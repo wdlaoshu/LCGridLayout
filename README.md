@@ -2,7 +2,7 @@
 
 > 基于 [vaeann/LCGridLayout](https://github.com/vaeann/LCGridLayout) 的 `v0.0.2-beta02`（`c13f20e`）继续开发；原始项目为 [Kan9e/LCGridLayout](https://github.com/Kan9e/LCGridLayout)。保留两者署名，按 **AGPL-3.0** 分发，见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
-当前版本 **1.2.0**。安装文件与对应源码见 [GitHub Releases](https://github.com/wdlaoshu/LCGridLayout/releases)。插件用于 LiveContainer 3.8.0+、iOS 15+、arm64；版本门禁通过不等于所有宿主版本均已验证。
+当前版本 **1.2.1**。安装文件与对应源码见 [GitHub Releases](https://github.com/wdlaoshu/LCGridLayout/releases)。插件用于 LiveContainer 3.8.0+、iOS 15+、arm64；版本门禁通过不等于所有宿主版本均已验证。
 
 ## 1.2.0
 
@@ -82,6 +82,7 @@ bash scripts/build.sh
 
 ## 变更记录
 
+- **1.2.1**：修复下拉刷新偶尔卡住菊花——统一收尾入口，并在手势/布局稳定后再补一次 `endRefreshing`；切回原生列表时也清理未完成的刷新状态。
 - **1.2.0**：更新改为「替换 + 手动签名」——不再尝试 ZSign 自动签名，下载校验后直接替换 Tweaks 里的文件并提示去签名。
 - **1.1.0**：检查更新支持自动安装（ZSign 重签 + 校验通过后原子替换，失败不动旧版）；其余与 1.0.0 相同。
 - **1.0.0**：正式版。新增「检查更新」（GitHub Release 检测、自动检查、跳过版本、打开发布页）；其余功能与 0.0.8 相同。
