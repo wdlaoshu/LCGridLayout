@@ -1,4 +1,4 @@
-# LCGridLayout 1.2.1 安装与使用
+# LCGridLayout 1.2.2 安装与使用
 
 安装文件与 SHA-256 见 [GitHub Releases](https://github.com/wdlaoshu/LCGridLayout/releases)；对应源码在同页附件与仓库分支中。
 
@@ -6,7 +6,7 @@
 
 1. 确认 LiveContainer 版本 >= 3.8.0、iOS >= 15、arm64，并已导入用于模块签名的证书。
 2. 在全局 Tweaks 根目录移除旧的 `LCGridLayout*`，只保留一个版本。
-3. 导入 `LCGridLayout_v<版本>.dylib`（当前 1.2.1），在 LC 内使用当前证书重签。构建时的 ad hoc 签名不能替代这一步。
+3. 导入 `LCGridLayout_v<版本>.dylib`（当前 1.2.2），在 LC 内使用当前证书重签。构建时的 ad hoc 签名不能替代这一步。
 4. 开启 Settings → Developer Settings → Load Tweaks to LiveContainer Itself。若开发设置未显示，按宿主操作连点版本号开启。
 5. 完全退出 LC，再打开，默认应进入网格。旧版本保存的原生模式不再恢复。
 

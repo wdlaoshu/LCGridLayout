@@ -5,6 +5,14 @@ AGPL-3.0 第 5(a) 条要求衍生作品标注修改并给出日期。以下是�
 
 同步上游时不要删除本文件，也不要删掉 `.github/upstream-state.json`。
 
+## 1.2.2 — 设置面板改为自绘贴底（2026-11-30）
+
+- 现象：iOS 26 把 `.medium` 的系统 sheet 渲染成四周内缩的悬浮卡片，半屏时底部与屏幕边缘之间露出一条后面的网格。
+- 处理：不再用 `UISheetPresentationController`，新增 `LGSettingsPanelController`：面板直接钉在屏幕底部（`bottomAnchor` 到 view 底边），顶部 24pt 圆角 + 拖动把手；半屏高度为屏幕 58%，可拖到全屏（顶部留安全区 8pt），下拉超过阈值或点遮罩关闭。
+- 设置内容仍是 `LGSheetController`，作为子控制器嵌入；关闭/带跳转的选项通过 `dismissRequest` 先收起面板再执行（相册、分享、检查更新都依赖这个顺序）。
+- 关闭按钮、遮罩点击、下拉关闭统一走面板动画；`LGSheetController` 在 `viewSafeAreaInsetsDidChange` 里给滚动视图补 Home 指示条内边距。
+- 删掉 1.1.0 用的 `backgroundEffect` / `preferredCornerRadius` 兼容代码——不再有系统 sheet 参与。
+
 ## 1.2.1 — 修复下拉刷新菊花卡住（2026-11-30）
 
 - 根因：`refresh` 在同一轮 runloop 里对刷新控件调用 `endRefreshing`，用户手指未离开、或刷新由切标签/回前台触发时，UIKit 会忽略这次收尾；被移除的 collection 也不会再收到收尾。
