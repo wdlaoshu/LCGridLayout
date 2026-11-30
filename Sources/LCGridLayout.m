@@ -1662,7 +1662,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     CGFloat footerGap = 14;
     CGRect frame = CGRectMake(0, contentTop + headerHeight, w,
         MAX(0, h - (contentTop + headerHeight) - safe.bottom - footerHeight - footerGap - 2));
-    frame.size.height = MAX(0, frame.size.height - 24);
+    // The space dots only earn their 24pt when there is more than one space to switch
+    // between; with a single space the strip is dead layout (and used to show a lone
+    // house marker above the counter).
+    BOOL showsSpaces = self.spaces.count > 1 && self.search.text.length == 0;
+    frame.size.height = MAX(0, frame.size.height - (showsSpaces ? 24 : 0));
     BOOL resized = !CGSizeEqualToSize(self.spacesPager.bounds.size, frame.size);
     if (resized && self.draggingCell) [self finishSpaceDragCancelled:YES];
     self.spacesPager.frame = frame;
@@ -2645,13 +2649,15 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     LGSessionSpaceID = self.currentSpaceID;
     self.collection = self.spaceCollections[self.search.text.length ? @"search" : self.currentSpaceID];
     self.spacesPager.scrollEnabled = !self.draggingCell && !self.search.text.length && self.spaces.count > 1;
-    self.spaceControl.hidden = self.search.text.length > 0;
+    // One space needs no page indicator: the marker had nothing to point at and sat
+    // alone above the counter. Plain dots, only from two spaces up (and never while
+    // searching). No per-page indicator image: that API is iOS 16+ and the plugin
+    // still declares iOS 15 support.
+    BOOL showsSpaces = self.spaces.count > 1 && self.search.text.length == 0;
+    if (self.spaceControl.hidden != !showsSpaces) [self.view setNeedsLayout];
+    self.spaceControl.hidden = !showsSpaces;
     self.spaceControl.enabled = !self.draggingCell;
     self.spaceControl.numberOfPages = self.spaces.count;
-    for (NSUInteger i = 0; i < self.spaces.count; i++) {
-        BOOL home = [self.spaces[i][@"id"] isEqual:LGHomeSpace];
-        [self.spaceControl setIndicatorImage:home ? [UIImage systemImageNamed:@"house.fill"] : nil forPage:i];
-    }
     self.spaceControl.currentPage = LGSpaceIndex(self.spaces, self.currentSpaceID);
     // Publish item counts before changing frames/offsets can ask UIKit for cells.
     [self reloadSpaceCells];
