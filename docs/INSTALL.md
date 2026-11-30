@@ -1,12 +1,12 @@
-# LCGridLayout 0.0.6 安装与使用
+# LCGridLayout 1.0.0 安装与使用
 
-本版本基于 vaeann v0.0.2-beta02，安装文件和 SHA-256 见 [GitHub Release](https://github.com/Kan9e/LCGridLayout/releases/tag/v0.0.6)。
+安装文件与 SHA-256 见 [GitHub Releases](https://github.com/wdlaoshu/LCGridLayout/releases)；对应源码在同页附件与仓库分支中。
 
 ## 安装
 
 1. 确认 LiveContainer 版本 >= 3.8.0、iOS >= 15、arm64，并已导入用于模块签名的证书。
 2. 在全局 Tweaks 根目录移除旧的 `LCGridLayout*`，只保留一个版本。
-3. 导入 `dist/LCGridLayout_v0.0.6.dylib`，在 LC 内使用当前证书重签。构建时的 ad hoc 签名不能替代这一步。
+3. 导入 `LCGridLayout_v<版本>.dylib`（当前 1.0.0），在 LC 内使用当前证书重签。构建时的 ad hoc 签名不能替代这一步。
 4. 开启 Settings → Developer Settings → Load Tweaks to LiveContainer Itself。若开发设置未显示，按宿主操作连点版本号开启。
 5. 完全退出 LC，再打开，默认应进入网格。旧版本保存的原生模式不再恢复。
 
@@ -37,6 +37,7 @@
 - 长按图标 → 更换图标 → 相册选择图片；自动居中裁切为正方形。取消不改变原图标。
 - 有定制时，菜单提供分别恢复原名称、原图标；恢复其中一项不会清除另一项。
 - 打开图标菜单、成功开始拖动、长按打开设置会请求短震。设置里的「测试短震」走同一条路径，「系统触感」用于独立对比；失败时导出日志。没有触觉硬件的设备不会因此产生物理振动。
+- 「网格设置 → 检查更新」显示当前版本并可手动检查；启动后自动检查（成功一次后 6 小时再查）。发现新版本可「前往下载」跳转 Release，下载、导入、重签仍在 Tweaks 页面完成；「跳过此版本」后不再自动提示。
 - 搜索展开、排序、隐藏/卸载、背景与微珠联动沿用分支行为。共享应用不提供卸载；隐藏或卸载后建议重启 LC 刷新原生模型。
 
 空间布局保存在 `LCGridLayout.spaces`，不修改应用包。原生列表没有空间概念；仅当原生已选 custom 排序时，沿用原逻辑同步从左到右的应用顺序。
