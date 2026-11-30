@@ -41,7 +41,7 @@ BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已
 | 冷启动模式 | LGSessionNativeMode，仅进程内变量；启动移除旧 LCGridLayout.nativeList 偏好 |
 | 隐藏解锁状态 | LGSessionHiddenUnlocked，仅进程内变量；认证后设置，页面 refresh 读取，重启清空 |
 | 检查更新 | LGInstalledVersion / LGUpdateChecker；scheduleAutomaticCheckIfNeeded；设置行 checkUpdateTapped；版本比较 LGVersionIsNewer |
-| 自动安装 | LGUpdateDataIsDylib / LGUpdateSHA256Hex / LGUpdateInstalledPath；installData:release:progress:（暂存→ZSign→checkCodeSignature→rename）；失败回退 saveForManualInstall |
+| 自动安装 | LGUpdateDataIsDylib / LGUpdateSHA256Hex / LGUpdateInstalledPath；installData:release:progress:（暂存→rename 为新版本名→删除旧文件→提示手动签名） |
 
 ## 持久化
 
