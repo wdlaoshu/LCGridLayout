@@ -6,6 +6,11 @@ name: Import source branch
 on:
   workflow_dispatch:
     inputs:
+      source_repo:
+        description: "Release 所在仓库（fork 通常没有 Release，默认上游）"
+        type: string
+        required: true
+        default: "Kan9e/LCGridLayout"
       release_tag:
         description: "要导入的 Release tag（资产名需包含 -source.zip）"
         type: string
@@ -45,10 +50,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.release_tag }}
+          SOURCE_REPO: ${{ inputs.source_repo }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/release /tmp/tree
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*-source.zip' -D /tmp/release
+          gh release download "$TAG" -R "$SOURCE_REPO" -p '*-source.zip' -D /tmp/release
           ls -l /tmp/release
           unzip -q /tmp/release/*-source.zip -d /tmp/tree
           SRC="$(find /tmp/tree -mindepth 1 -maxdepth 1 -type d | head -1)"
