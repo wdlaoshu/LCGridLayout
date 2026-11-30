@@ -434,7 +434,6 @@ static NSString *LGUpdateInstalledPath(void) {
 - (void)downloadAndInstallRelease:(NSDictionary<NSString *, NSString *> *)release;
 - (UIAlertController *)presentProgressWithMessage:(NSString *)message;
 - (void)finishProgress:(UIAlertController *)progress title:(NSString *)title message:(NSString *)message;
-- (nullable NSString *)saveForManualInstall:(NSData *)data release:(NSDictionary<NSString *, NSString *> *)release;
 - (void)installData:(NSData *)data
             release:(NSDictionary<NSString *, NSString *> *)release
            progress:(UIAlertController *)progress;
@@ -680,14 +679,6 @@ static NSString *LGUpdateInstalledPath(void) {
     });
 }
 
-- (nullable NSString *)saveForManualInstall:(NSData *)data release:(NSDictionary<NSString *, NSString *> *)release {
-    NSString *documents = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    if (!documents.length) return nil;
-    NSString *name = [NSString stringWithFormat:@"LCGridLayout_v%@.dylib", release[@"version"] ?: @"update"];
-    NSString *path = [documents stringByAppendingPathComponent:name];
-    return [data writeToFile:path options:NSDataWritingAtomic error:nil] ? path : nil;
-}
-
 - (void)installData:(NSData *)data
             release:(NSDictionary<NSString *, NSString *> *)release
            progress:(UIAlertController *)progress {
@@ -706,8 +697,8 @@ static NSString *LGUpdateInstalledPath(void) {
         return;
     }
 
-    // Sign inside a hidden staging folder first: a half-written or unsigned file must
-    // never appear in the Tweaks folder, where LC would load it on the next launch.
+    // Stage the download in a hidden folder first: a half-written file must never
+    // appear in the Tweaks folder, where LC would try to load it on the next launch.
     NSString *stagingDirectory = [destination.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".lcgridlayout-update"];
     if (![fileManager createDirectoryAtPath:stagingDirectory withIntermediateDirectories:YES attributes:nil error:nil]) {
         [self finishProgress:progress title:@"更新失败" message:@"无法创建临时更新目录。"];
@@ -730,101 +721,32 @@ static NSString *LGUpdateInstalledPath(void) {
         return;
     }
 
-    Class utils = NSClassFromString(@"LCUtils");
-    Class shared = NSClassFromString(@"LCSharedUtils");
-    SEL signSelector = NSSelectorFromString(@"signFilesWithZSignWithURLs:completionHandler:");
-    SEL certificateSelector = NSSelectorFromString(@"certificateData");
-    SEL passwordSelector = NSSelectorFromString(@"certificatePassword");
-
-    BOOL signerReady = utils && [utils respondsToSelector:signSelector] &&
-                       [utils respondsToSelector:certificateSelector] &&
-                       shared && [shared respondsToSelector:passwordSelector];
-    if (signerReady) {
-        @try {
-            id certificate = ((id (*)(id, SEL))objc_msgSend)(utils, certificateSelector);
-            id password = ((id (*)(id, SEL))objc_msgSend)(shared, passwordSelector);
-            signerReady = [certificate isKindOfClass:NSData.class] && [certificate length] > 0 &&
-                          [password isKindOfClass:NSString.class] && [password length] > 0;
-        } @catch (__unused NSException *exception) {
-            signerReady = NO;
-        }
-    }
-
-    __weak typeof(self) weakSelf = self;
-    __block BOOL completionDelivered = NO;
-    void (^finishInstall)(BOOL, NSError *) = ^(BOOL signedOK, NSError *signError) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || completionDelivered) return;
-            completionDelivered = YES;
-
-            if (!signedOK) {
-                NSString *saved = [strongSelf saveForManualInstall:data release:release];
-                [fileManager removeItemAtPath:stagingDirectory error:nil];
-                NSString *pathText = saved ?: @"（保存失败，请直接到 Releases 下载）";
-                [strongSelf finishProgress:progress
-                                     title:@"需要手动签名"
-                                   message:[NSString stringWithFormat:@"当前环境没有可用的自动签名（证书或密码缺失）。\n\n新版本已保存到：\n%@\n\n旧版本未被修改。请在 LiveContainer → Tweaks 里删除旧的 LCGridLayout，再导入上面的文件并签名，然后完全退出重开。", pathText]];
-                return;
-            }
-
-            NSString *target = [destination.stringByDeletingLastPathComponent stringByAppendingPathComponent:stagedName];
-            BOOL renamed = rename(temporary.fileSystemRepresentation, target.fileSystemRepresentation) == 0;
-            if (!renamed) {
-                renamed = [data writeToFile:target options:NSDataWritingAtomic error:nil];
-            }
-            if (!renamed) {
-                [fileManager removeItemAtPath:stagingDirectory error:nil];
-                [strongSelf finishProgress:progress title:@"更新失败" message:@"替换插件文件失败，旧版本未被修改。"];
-                return;
-            }
-            // The version is part of the file name, so the previous file has to go;
-            // otherwise LC would load two copies of the tweak on the next launch.
-            if (![target isEqualToString:destination]) {
-                [fileManager removeItemAtPath:destination error:nil];
-            }
-            [fileManager removeItemAtPath:stagingDirectory error:nil];
-
-            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-            [defaults setObject:target forKey:LGUpdateInstalledKey];
-            [defaults synchronize];
-
-            [strongSelf finishProgress:progress
-                                 title:@"更新完成"
-                               message:[NSString stringWithFormat:@"已更新到 v%@ 并完成签名。\n\n请完全退出 LiveContainer 后重新打开，新版本才会加载。", release[@"version"]]];
-        });
-    };
-
-    if (!signerReady) {
-        NSError *error = [NSError errorWithDomain:@"LCGridLayout.Update" code:1
-                                        userInfo:@{NSLocalizedDescriptionKey: @"当前环境没有可用的 LC 签名接口"}];
-        finishInstall(NO, error);
+    // LiveContainer signs tweaks from its own Tweaks page; the plugin cannot, and a
+    // signature is not required to write the file. Put the verified download in place,
+    // remove the old version (a stale second copy would be loaded as well), then ask
+    // the user to sign it manually in Tweaks.
+    NSString *target = [destination.stringByDeletingLastPathComponent stringByAppendingPathComponent:stagedName];
+    BOOL replaced = rename(temporary.fileSystemRepresentation, target.fileSystemRepresentation) == 0;
+    if (!replaced) replaced = [data writeToFile:target options:NSDataWritingAtomic error:nil];
+    if (!replaced) {
+        [fileManager removeItemAtPath:stagingDirectory error:nil];
+        [self finishProgress:progress
+                       title:@"更新失败"
+                     message:@"写入新版本失败，旧版本已保留。请到 Releases 手动下载。"];
         return;
     }
-
-    __block BOOL signCallbackDelivered = NO;
-    void (^signCompletion)(BOOL, NSError *) = ^(BOOL success, NSError *signError) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (signCallbackDelivered) return;
-            signCallbackDelivered = YES;
-            BOOL verified = success;
-            if (verified) {
-                BOOL (*checkSignature)(const char *) = (BOOL (*)(const char *))dlsym(RTLD_DEFAULT, "checkCodeSignature");
-                if (checkSignature) verified = checkSignature(temporary.fileSystemRepresentation);
-            }
-            finishInstall(verified, signError);
-        });
-    };
-
-    @try {
-        ((id (*)(id, SEL, NSArray *, id))objc_msgSend)(utils, signSelector,
-            @[[NSURL fileURLWithPath:temporary]],
-            ^(BOOL success, NSError *error) { signCompletion(success, error); });
-    } @catch (NSException *exception) {
-        NSError *error = [NSError errorWithDomain:@"LCGridLayout.Update" code:2
-                                        userInfo:@{NSLocalizedDescriptionKey: exception.reason ?: @"签名接口异常"}];
-        finishInstall(NO, error);
+    if (![target isEqualToString:destination]) {
+        [fileManager removeItemAtPath:destination error:nil];
     }
+    [fileManager removeItemAtPath:stagingDirectory error:nil];
+
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:target forKey:LGUpdateInstalledKey];
+    [defaults synchronize];
+
+    [self finishProgress:progress
+                   title:@"已替换，待签名"
+                 message:[NSString stringWithFormat:@"已把 v%@ 放进 LiveContainer 的 Tweaks 目录，旧版本已删除。\n\n请打开 LiveContainer → Tweaks，点右上角签名按钮完成签名，然后完全退出并重新打开 LC。\n\n签名之前新版本不会被加载。", release[@"version"]]];
 }
 
 @end
