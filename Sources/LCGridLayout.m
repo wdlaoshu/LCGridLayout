@@ -1673,6 +1673,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) NSUInteger footerTapCount;
 @property(nonatomic) CFTimeInterval lastFooterTap;
 @property(nonatomic) BOOL draggingCell;
+@property(nonatomic) NSUInteger refreshEndToken;
 @property(nonatomic) BOOL moved;
 @property(nonatomic) BOOL menuShown;
 @property(nonatomic) NSInteger menuToken;
@@ -2421,7 +2422,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.presentedViewController.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     [self syncIconAppearance];
 }
-- (void)showNative { [self.view endEditing:YES]; self.nativeMode = YES; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; }
+- (void)showNative { [self.view endEditing:YES]; [self lgEndRefreshing]; self.nativeMode = YES; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; }
 - (void)showGrid { self.nativeMode = NO; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; [self refresh]; }
 - (void)refresh {
     [self.failedIcons removeAllObjects];
@@ -2445,7 +2446,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     // Keep the icon cache: clearing it forced every icon to be regenerated on each
     // tab switch, which is what made returning to this page stall for ~1s.
     [self filter];
-    for (UICollectionView *collection in self.spaceCollections.allValues) [collection.refreshControl endRefreshing];
+    [self lgEndRefreshing];
     // Log on change only: a rescan runs on every tab return and the line was printed
     // dozens of times a minute, burying anything useful.
     NSUInteger total = all.count + LGCountAmbiguous + LGCountDamaged;
@@ -2456,6 +2457,29 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
                (unsigned long)LGCountAmbiguous, (unsigned long)LGCountDamaged]);
     }
 }
+// Ending the spinner in the same run loop as the pull (or while the finger is still
+// down, or when the pull happened on a collection that the rebuild just removed) can be
+// swallowed by UIKit, leaving the spinner hanging. End it now, then again once the
+// gesture/layout has settled; a newer refresh bumps the token and cancels the retry.
+- (void)lgEndRefreshing {
+    self.refreshEndToken += 1;
+    NSUInteger token = self.refreshEndToken;
+    NSMutableSet<UICollectionView *> *targets = [NSMutableSet setWithArray:self.spaceCollections.allValues];
+    if (self.collection) [targets addObject:self.collection];
+    for (UICollectionView *collection in targets) [collection.refreshControl endRefreshing];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.refreshEndToken != token) return;
+        NSMutableSet<UICollectionView *> *again = [NSMutableSet setWithArray:strongSelf.spaceCollections.allValues];
+        if (strongSelf.collection) [again addObject:strongSelf.collection];
+        for (UICollectionView *collection in again) {
+            if (collection.refreshControl.isRefreshing) [collection.refreshControl endRefreshing];
+        }
+    });
+}
+
 - (void)filter {
     [self finishSpaceDragCancelled:YES];
     NSString *query = self.search.text ?: @"";
