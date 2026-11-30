@@ -7,7 +7,11 @@
 #import <CoreHaptics/CoreHaptics.h>
 #import <ImageIO/ImageIO.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <mach-o/loader.h>
 #import <sys/stat.h>
+#import <string.h>
+#import <stdlib.h>
+#import <stdio.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -262,31 +266,18 @@ static NSString *LGLoadedName(void) {
 }
 
 // Installed version: the release file is named LCGridLayout_v<version>.dylib, so the
-// loaded path is the most reliable source. The build script also bakes VERSION in as a
-// fallback for renamed files.
+// loaded path is the most reliable source. The build script bakes VERSION in as a
+// fallback for renamed files, and an in-app update records the version it wrote to disk
+// (that file only becomes the loaded one after a restart).
 #ifndef LG_VERSION_FALLBACK
-#define LG_VERSION_FALLBACK "1.0.0"
+#define LG_VERSION_FALLBACK "1.1.0"
 #endif
-
-static NSString *LGInstalledVersion(void) {
-    static NSString *version;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *name = LGLoadedName();
-        NSRegularExpression *pattern = [NSRegularExpression regularExpressionWithPattern:@"v([0-9]+\\.[0-9]+\\.[0-9]+)"
-                                                                                 options:0 error:nil];
-        NSTextCheckingResult *match = [pattern firstMatchInString:name options:0 range:NSMakeRange(0, name.length)];
-        version = match ? [name substringWithRange:[match rangeAtIndex:1]] : @LG_VERSION_FALLBACK;
-    });
-    return version;
-}
-
-// MARK: - Update check (ported from LCSwitcher)
 
 static NSString *const LGUpdateReleaseAPI = @"https://api.github.com/repos/wdlaoshu/LCGridLayout/releases/latest";
 static NSString *const LGUpdateAttemptKey = @"LCGridLayout.update.lastAttempt";
 static NSString *const LGUpdateSuccessKey = @"LCGridLayout.update.lastSuccess";
 static NSString *const LGUpdateSkippedKey = @"LCGridLayout.update.skippedVersion";
+static NSString *const LGUpdateInstalledKey = @"LCGridLayout.update.installedFile";
 static NSTimeInterval const LGUpdateRefreshInterval = 6.0 * 60.0 * 60.0;
 static NSTimeInterval const LGUpdateRetryInterval = 15.0 * 60.0;
 
@@ -314,6 +305,34 @@ static BOOL LGVersionIsNewer(NSString *candidate, NSString *current) {
     }
     return NO;
 }
+
+static NSString *LGInstalledVersion(void) {
+    static NSString *version;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *name = LGLoadedName();
+        NSRegularExpression *pattern = [NSRegularExpression regularExpressionWithPattern:@"v([0-9]+\\.[0-9]+\\.[0-9]+)"
+                                                                                 options:0 error:nil];
+        NSTextCheckingResult *match = [pattern firstMatchInString:name options:0 range:NSMakeRange(0, name.length)];
+        NSString *detected = match ? [name substringWithRange:[match rangeAtIndex:1]] : @LG_VERSION_FALLBACK;
+        // An update installed by this app is on disk but not loaded yet; only trust the
+        // recorded file while it still exists, so a manual downgrade is not masked.
+        NSString *installedPath = [NSUserDefaults.standardUserDefaults stringForKey:LGUpdateInstalledKey];
+        if (installedPath.length && [NSFileManager.defaultManager fileExistsAtPath:installedPath]) {
+            NSTextCheckingResult *installedMatch = [pattern firstMatchInString:installedPath.lastPathComponent
+                                                                      options:0
+                                                                        range:NSMakeRange(0, installedPath.lastPathComponent.length)];
+            if (installedMatch) {
+                NSString *pending = [installedPath.lastPathComponent substringWithRange:[installedMatch rangeAtIndex:1]];
+                if (LGVersionIsNewer(pending, detected)) detected = pending;
+            }
+        }
+        version = detected;
+    });
+    return version;
+}
+
+// MARK: - Update check and self-install (ported from LCSwitcher)
 
 static UIViewController *LGUpdateTopViewController(void) {
     UIWindow *keyWindow = nil, *fallbackWindow = nil;
@@ -348,6 +367,60 @@ static UIAlertAction *LGUpdateOKAction(void) {
     return [UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil];
 }
 
+// The download must be a single arm64 dylib whose install name is this plugin, so a
+// wrong/hostile asset is rejected before anything is written to the Tweaks folder.
+static BOOL LGUpdateDataIsDylib(NSData *data) {
+    if (data.length < sizeof(struct mach_header_64) || data.length > 32 * 1024 * 1024) return NO;
+    const struct mach_header_64 *header = (const struct mach_header_64 *)data.bytes;
+    if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64 || header->filetype != MH_DYLIB) return NO;
+
+    NSUInteger offset = sizeof(struct mach_header_64);
+    if (header->ncmds > 10000 || header->sizeofcmds > data.length - offset) return NO;
+    NSUInteger commandsEnd = offset + header->sizeofcmds;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (offset + sizeof(struct load_command) > commandsEnd) return NO;
+        const struct load_command *command = (const struct load_command *)((const uint8_t *)data.bytes + offset);
+        if (command->cmdsize < sizeof(struct load_command) || command->cmdsize > commandsEnd - offset) return NO;
+        if (command->cmd == LC_ID_DYLIB && command->cmdsize >= sizeof(struct dylib_command)) {
+            const struct dylib_command *dylib = (const struct dylib_command *)command;
+            NSUInteger nameOffset = dylib->dylib.name.offset;
+            if (nameOffset < command->cmdsize) {
+                const char *name = (const char *)command + nameOffset;
+                if (memchr(name, 0, command->cmdsize - nameOffset) && strstr(name, "LCGridLayout")) return YES;
+            }
+        }
+        offset += command->cmdsize;
+    }
+    return NO;
+}
+
+static NSString *LGUpdateSHA256Hex(NSData *data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+
+// Only the file LC actually loaded, and only when it lives in a Tweaks folder: that
+// excludes TrollFools/jailbreak injections where replacing the file is not supported.
+static NSString *LGUpdateInstalledPath(void) {
+    Dl_info info;
+    if (dladdr((const void *)&LGLoadedName, &info) == 0 || !info.dli_fname) return nil;
+    NSString *path = [[NSString stringWithUTF8String:info.dli_fname] stringByResolvingSymlinksInPath];
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return nil;
+
+    NSString *directory = path.stringByDeletingLastPathComponent;
+    const char *envFolder = getenv("LC_GLOBAL_TWEAKS_FOLDER");
+    if (envFolder && envFolder[0]) {
+        NSString *folder = [[NSString stringWithUTF8String:envFolder] stringByResolvingSymlinksInPath];
+        if ([directory isEqualToString:folder]) return path;
+    }
+    if ([directory.lastPathComponent isEqualToString:@"Tweaks"]) return path;
+    return nil;
+}
+
 @interface LGUpdateChecker : NSObject
 @property(nonatomic, strong) NSURLSession *session;
 + (instancetype)shared;
@@ -355,8 +428,21 @@ static UIAlertAction *LGUpdateOKAction(void) {
 - (void)checkUserInitiated:(BOOL)userInitiated;
 @end
 
+@interface LGUpdateChecker ()
+- (nullable NSDictionary<NSString *, NSString *> *)releaseFromJSON:(id)json;
+- (void)promptForRelease:(NSDictionary<NSString *, NSString *> *)release;
+- (void)downloadAndInstallRelease:(NSDictionary<NSString *, NSString *> *)release;
+- (UIAlertController *)presentProgressWithMessage:(NSString *)message;
+- (void)finishProgress:(UIAlertController *)progress title:(NSString *)title message:(NSString *)message;
+- (nullable NSString *)saveForManualInstall:(NSData *)data release:(NSDictionary<NSString *, NSString *> *)release;
+- (void)installData:(NSData *)data
+            release:(NSDictionary<NSString *, NSString *> *)release
+           progress:(UIAlertController *)progress;
+@end
+
 @implementation LGUpdateChecker {
     BOOL _busy;
+    BOOL _installing;
 }
 
 + (instancetype)shared {
@@ -370,7 +456,7 @@ static UIAlertAction *LGUpdateOKAction(void) {
     if ((self = [super init])) {
         NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         configuration.timeoutIntervalForRequest = 25.0;
-        configuration.timeoutIntervalForResource = 120.0;
+        configuration.timeoutIntervalForResource = 180.0;
         _session = [NSURLSession sessionWithConfiguration:configuration];
     }
     return self;
@@ -378,8 +464,6 @@ static UIAlertAction *LGUpdateOKAction(void) {
 
 + (void)scheduleAutomaticCheckIfNeeded {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        // Only the host process updates, and only while it is actually in front: an
-        // alert queued from the background would appear out of context later.
         if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         NSTimeInterval now = NSDate.date.timeIntervalSince1970;
@@ -471,6 +555,26 @@ static UIAlertAction *LGUpdateOKAction(void) {
     NSString *version = ([tag hasPrefix:@"v"] || [tag hasPrefix:@"V"]) ? [tag substringFromIndex:1] : tag;
     if (!LGVersionNumberIsValid(version)) return nil;
 
+    NSString *assetURL = @"", *digest = @"";
+    id assets = json[@"assets"];
+    if ([assets isKindOfClass:NSArray.class]) {
+        for (id item in assets) {
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSString *name = item[@"name"];
+            if (![name isKindOfClass:NSString.class]) continue;
+            if (![name hasPrefix:@"LCGridLayout"] || ![name hasSuffix:@".dylib"]) continue;
+            NSString *candidateURL = item[@"browser_download_url"];
+            NSString *candidateDigest = item[@"digest"];
+            if (![candidateURL isKindOfClass:NSString.class] || !candidateURL.length) continue;
+            if (![candidateDigest isKindOfClass:NSString.class] || ![candidateDigest hasPrefix:@"sha256:"] || candidateDigest.length != 71) continue;
+            NSURL *parsed = [NSURL URLWithString:candidateURL];
+            if (![parsed.scheme isEqualToString:@"https"] || ![parsed.host isEqualToString:@"github.com"]) continue;
+            assetURL = candidateURL;
+            digest = candidateDigest;
+            break;
+        }
+    }
+
     id body = json[@"body"];
     NSString *notes = [body isKindOfClass:NSString.class] ? body : @"";
     notes = [notes stringByReplacingOccurrencesOfString:@"\r" withString:@""];
@@ -481,16 +585,24 @@ static UIAlertAction *LGUpdateOKAction(void) {
     }
     if (!notes.length) notes = @"此版本未提供更新说明。";
 
-    return @{@"version": version, @"tag": tag, @"notes": notes, @"url": url};
+    return @{@"version": version, @"tag": tag, @"notes": notes, @"url": url, @"asset": assetURL, @"digest": digest};
 }
 
 - (void)promptForRelease:(NSDictionary<NSString *, NSString *> *)release {
     NSString *title = [NSString stringWithFormat:@"发现新版本 %@", release[@"tag"]];
     NSString *message = [NSString stringWithFormat:@"当前版本 v%@\n\n%@", LGInstalledVersion(), release[@"notes"]];
+    __weak typeof(self) weakSelf = self;
 
-    UIAlertAction *open = [UIAlertAction actionWithTitle:@"前往下载" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-        NSURL *page = [NSURL URLWithString:release[@"url"]];
-        if (page) [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
+    BOOL canInstall = release[@"asset"].length && release[@"digest"].length;
+    UIAlertAction *install = [UIAlertAction actionWithTitle:(canInstall ? @"立即更新" : @"前往下载")
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(__unused UIAlertAction *action) {
+        if (canInstall) {
+            [weakSelf downloadAndInstallRelease:release];
+        } else {
+            NSURL *page = [NSURL URLWithString:release[@"url"]];
+            if (page) [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
+        }
     }];
     UIAlertAction *skip = [UIAlertAction actionWithTitle:@"跳过此版本" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -499,7 +611,220 @@ static UIAlertAction *LGUpdateOKAction(void) {
     }];
     UIAlertAction *later = [UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil];
 
-    LGPresentUpdateAlert(title, message, @[open, skip, later]);
+    LGPresentUpdateAlert(title, message, @[install, skip, later]);
+}
+
+- (UIAlertController *)presentProgressWithMessage:(NSString *)message {
+    UIViewController *presenter = LGUpdateTopViewController();
+    if (!presenter) return nil;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"正在更新 LCGridLayout"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    alert.overrideUserInterfaceStyle = LGPreferredAppearance();
+    [presenter presentViewController:alert animated:NO completion:nil];
+    return alert;
+}
+
+- (void)finishProgress:(UIAlertController *)progress title:(NSString *)title message:(NSString *)message {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_installing = NO;
+        [progress dismissViewControllerAnimated:YES completion:^{
+            LGPresentUpdateAlert(title, message ?: @"", @[LGUpdateOKAction()]);
+        }];
+    });
+}
+
+- (void)downloadAndInstallRelease:(NSDictionary<NSString *, NSString *> *)release {
+    if (_installing) return;
+    _installing = YES;
+
+    // The alert that started this is still dismissing; present the progress sheet after it.
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UIAlertController *progress = [strongSelf presentProgressWithMessage:@"正在下载更新…"];
+        if (!progress) {
+            strongSelf->_installing = NO;
+            return;
+        }
+
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:release[@"asset"]]];
+        request.timeoutInterval = 120.0;
+        [request setValue:@"application/octet-stream" forHTTPHeaderField:@"Accept"];
+        [request setValue:@"LCGridLayout" forHTTPHeaderField:@"User-Agent"];
+
+        [[strongSelf->_session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+            if (error || status != 200 || !data.length) {
+                NSString *reason = error.localizedDescription ?: [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)status];
+                [strongSelf finishProgress:progress title:@"更新失败" message:reason];
+                return;
+            }
+
+            NSString *expected = [release[@"digest"] substringFromIndex:@"sha256:".length].lowercaseString;
+            if (![LGUpdateSHA256Hex(data) isEqualToString:expected]) {
+                [strongSelf finishProgress:progress title:@"更新失败" message:@"SHA-256 校验不通过，已拒绝安装。"];
+                return;
+            }
+            if (!LGUpdateDataIsDylib(data)) {
+                [strongSelf finishProgress:progress title:@"更新失败" message:@"下载的文件不是有效的 arm64 LCGridLayout.dylib。"];
+                return;
+            }
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                progress.message = @"正在签名并替换插件…";
+                [strongSelf installData:data release:release progress:progress];
+            });
+        }] resume];
+    });
+}
+
+- (nullable NSString *)saveForManualInstall:(NSData *)data release:(NSDictionary<NSString *, NSString *> *)release {
+    NSString *documents = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    if (!documents.length) return nil;
+    NSString *name = [NSString stringWithFormat:@"LCGridLayout_v%@.dylib", release[@"version"] ?: @"update"];
+    NSString *path = [documents stringByAppendingPathComponent:name];
+    return [data writeToFile:path options:NSDataWritingAtomic error:nil] ? path : nil;
+}
+
+- (void)installData:(NSData *)data
+            release:(NSDictionary<NSString *, NSString *> *)release
+           progress:(UIAlertController *)progress {
+    NSString *destination = LGUpdateInstalledPath();
+    if (!destination) {
+        [self finishProgress:progress
+                       title:@"无法自动替换"
+                     message:@"没有在 LiveContainer 的 Tweaks 目录里找到正在加载的 LCGridLayout 文件（可能不是通过 Tweaks 页面安装的）。请到 Releases 手动下载并导入。"];
+        return;
+    }
+
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    struct stat info;
+    if (lstat(destination.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode)) {
+        [self finishProgress:progress title:@"更新失败" message:@"原插件不是普通文件，未进行替换。"];
+        return;
+    }
+
+    // Sign inside a hidden staging folder first: a half-written or unsigned file must
+    // never appear in the Tweaks folder, where LC would load it on the next launch.
+    NSString *stagingDirectory = [destination.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".lcgridlayout-update"];
+    if (![fileManager createDirectoryAtPath:stagingDirectory withIntermediateDirectories:YES attributes:nil error:nil]) {
+        [self finishProgress:progress title:@"更新失败" message:@"无法创建临时更新目录。"];
+        return;
+    }
+    NSString *stagedName = [NSString stringWithFormat:@"LCGridLayout_v%@.dylib", release[@"version"]];
+    NSString *temporary = [stagingDirectory stringByAppendingPathComponent:stagedName];
+
+    NSError *writeError = nil;
+    if (![data writeToFile:temporary options:NSDataWritingAtomic error:&writeError]) {
+        [fileManager removeItemAtPath:stagingDirectory error:nil];
+        [self finishProgress:progress title:@"更新失败"
+                     message:[NSString stringWithFormat:@"写入临时文件失败：%@", writeError.localizedDescription ?: @"未知错误"]];
+        return;
+    }
+    chmod(temporary.fileSystemRepresentation, MAX(info.st_mode & 0777, 0755));
+    if (![[NSData dataWithContentsOfFile:temporary] isEqualToData:data]) {
+        [fileManager removeItemAtPath:stagingDirectory error:nil];
+        [self finishProgress:progress title:@"更新失败" message:@"写入后校验失败，旧版本未被修改。"];
+        return;
+    }
+
+    Class utils = NSClassFromString(@"LCUtils");
+    Class shared = NSClassFromString(@"LCSharedUtils");
+    SEL signSelector = NSSelectorFromString(@"signFilesWithZSignWithURLs:completionHandler:");
+    SEL certificateSelector = NSSelectorFromString(@"certificateData");
+    SEL passwordSelector = NSSelectorFromString(@"certificatePassword");
+
+    BOOL signerReady = utils && [utils respondsToSelector:signSelector] &&
+                       [utils respondsToSelector:certificateSelector] &&
+                       shared && [shared respondsToSelector:passwordSelector];
+    if (signerReady) {
+        @try {
+            id certificate = ((id (*)(id, SEL))objc_msgSend)(utils, certificateSelector);
+            id password = ((id (*)(id, SEL))objc_msgSend)(shared, passwordSelector);
+            signerReady = [certificate isKindOfClass:NSData.class] && [certificate length] > 0 &&
+                          [password isKindOfClass:NSString.class] && [password length] > 0;
+        } @catch (__unused NSException *exception) {
+            signerReady = NO;
+        }
+    }
+
+    __weak typeof(self) weakSelf = self;
+    __block BOOL completionDelivered = NO;
+    void (^finishInstall)(BOOL, NSError *) = ^(BOOL signedOK, NSError *signError) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || completionDelivered) return;
+            completionDelivered = YES;
+
+            if (!signedOK) {
+                NSString *saved = [strongSelf saveForManualInstall:data release:release];
+                [fileManager removeItemAtPath:stagingDirectory error:nil];
+                NSString *pathText = saved ?: @"（保存失败，请直接到 Releases 下载）";
+                [strongSelf finishProgress:progress
+                                     title:@"需要手动签名"
+                                   message:[NSString stringWithFormat:@"当前环境没有可用的自动签名（证书或密码缺失）。\n\n新版本已保存到：\n%@\n\n旧版本未被修改。请在 LiveContainer → Tweaks 里删除旧的 LCGridLayout，再导入上面的文件并签名，然后完全退出重开。", pathText]];
+                return;
+            }
+
+            NSString *target = [destination.stringByDeletingLastPathComponent stringByAppendingPathComponent:stagedName];
+            BOOL renamed = rename(temporary.fileSystemRepresentation, target.fileSystemRepresentation) == 0;
+            if (!renamed) {
+                renamed = [data writeToFile:target options:NSDataWritingAtomic error:nil];
+            }
+            if (!renamed) {
+                [fileManager removeItemAtPath:stagingDirectory error:nil];
+                [strongSelf finishProgress:progress title:@"更新失败" message:@"替换插件文件失败，旧版本未被修改。"];
+                return;
+            }
+            // The version is part of the file name, so the previous file has to go;
+            // otherwise LC would load two copies of the tweak on the next launch.
+            if (![target isEqualToString:destination]) {
+                [fileManager removeItemAtPath:destination error:nil];
+            }
+            [fileManager removeItemAtPath:stagingDirectory error:nil];
+
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            [defaults setObject:target forKey:LGUpdateInstalledKey];
+            [defaults synchronize];
+
+            [strongSelf finishProgress:progress
+                                 title:@"更新完成"
+                               message:[NSString stringWithFormat:@"已更新到 v%@ 并完成签名。\n\n请完全退出 LiveContainer 后重新打开，新版本才会加载。", release[@"version"]]];
+        });
+    };
+
+    if (!signerReady) {
+        NSError *error = [NSError errorWithDomain:@"LCGridLayout.Update" code:1
+                                        userInfo:@{NSLocalizedDescriptionKey: @"当前环境没有可用的 LC 签名接口"}];
+        finishInstall(NO, error);
+        return;
+    }
+
+    __block BOOL signCallbackDelivered = NO;
+    void (^signCompletion)(BOOL, NSError *) = ^(BOOL success, NSError *signError) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (signCallbackDelivered) return;
+            signCallbackDelivered = YES;
+            BOOL verified = success;
+            if (verified) {
+                BOOL (*checkSignature)(const char *) = (BOOL (*)(const char *))dlsym(RTLD_DEFAULT, "checkCodeSignature");
+                if (checkSignature) verified = checkSignature(temporary.fileSystemRepresentation);
+            }
+            finishInstall(verified, signError);
+        });
+    };
+
+    @try {
+        ((id (*)(id, SEL, NSArray *, id))objc_msgSend)(utils, signSelector,
+            @[[NSURL fileURLWithPath:temporary]],
+            ^(BOOL success, NSError *error) { signCompletion(success, error); });
+    } @catch (NSException *exception) {
+        NSError *error = [NSError errorWithDomain:@"LCGridLayout.Update" code:2
+                                        userInfo:@{NSLocalizedDescriptionKey: exception.reason ?: @"签名接口异常"}];
+        finishInstall(NO, error);
+    }
 }
 
 @end
