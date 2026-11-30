@@ -1,8 +1,10 @@
 name: Import source branch
 
 # 一次性迁移工具：把已发布版本的源码树落到独立分支，避免用 API/浏览器逐字上传
-# 220KB 的单文件源码；同时把 build.yml 补到默认分支，让 workflow_dispatch 能从
-# 该分支触发构建。产物仍由 build.yml 构建，这里不重复编译。
+# 220KB 的单文件源码。
+#
+# 注意：GITHUB_TOKEN 没有（也无法被授予）workflows 权限，所以这里推的分支必须
+# 不含 .github/workflows/*；构建工作流由维护者单独上传到 main 与该分支。
 on:
   workflow_dispatch:
     inputs:
@@ -29,8 +31,6 @@ on:
 
 permissions:
   contents: write
-  # 分支里包含 .github/workflows/build.yml，没有这个 scope 会被 GitHub 拒绝推送。
-  workflows: write
 
 concurrency:
   group: import-source-${{ github.ref }}
@@ -87,25 +87,10 @@ jobs:
           git checkout -B "$BRANCH" origin/main
           git rm -rfq .
           cp -a "$SRC"/. .
+          # GITHUB_TOKEN 不能写 workflow 文件，构建工作流单独上传。
+          rm -rf .github/workflows
           git add -A
           git commit -q -m "LCGridLayout ${TAG#v}: 导入 Release 对应源码作为基线 [skip ci]"
           git push -f origin "HEAD:refs/heads/$BRANCH"
           echo "分支 \`$BRANCH\` → $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 给默认分支补上构建工作流
-        env:
-          BRANCH: ${{ inputs.branch }}
-        run: |
-          set -euo pipefail
-          # build.yml 必须存在于默认分支，workflow_dispatch 才能从其他分支触发。
-          # 用 GITHUB_TOKEN 推送不会触发新的 workflow run，不会产生一次必然失败的构建。
-          git fetch origin
-          git checkout -B ci-main origin/main
-          git checkout "origin/$BRANCH" -- .github/workflows/build.yml
-          if git diff --cached --quiet; then
-            echo "build.yml 已存在，跳过"
-            exit 0
-          fi
-          git commit -q -m "ci: 启用 dylib 构建工作流（与 $BRANCH 分支一致） [skip ci]"
-          git push origin ci-main:main
-          echo "main 已加入 .github/workflows/build.yml" >> "$GITHUB_STEP_SUMMARY"
+          echo "注意：本分支不含 .github/workflows/，需单独放入 build.yml。" >> "$GITHUB_STEP_SUMMARY"
