@@ -1593,6 +1593,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 // Grouped card layout instead of a tall action sheet: every setting is one row
 // in a rounded card, with segmented controls and switches as the input.
 @interface LGSheetController : UIViewController
+@property(nonatomic, strong) UIScrollView *scrollView;
+// Set when the sheet is hosted in a custom panel: dismissing then means asking the
+// panel to animate away, not -dismissViewControllerAnimated: on a child controller.
+@property(nonatomic, copy) void (^dismissRequest)(void (^completion)(void));
+- (void)lgDismiss:(void (^)(void))completion;
 @property(nonatomic, copy) NSString *summary;
 @property(nonatomic) NSInteger columns;
 @property(nonatomic) BOOL showNames;
@@ -1613,6 +1618,14 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (UIView *)separator;
 - (UIButton *)pillButton:(NSString *)title action:(SEL)action;
 - (UIView *)settingCardWithTitle:(UIView *)title control:(UIControl *)control;
+@end
+
+// Self-drawn bottom panel. iOS 26 turns a .medium sheet into a floating card with a
+// gap under it, so the sheet chrome is replaced by a view pinned to the screen bottom.
+@interface LGSettingsPanelController : UIViewController
+@property(nonatomic, strong) LGSheetController *content;
+- (void)animateIn;
+- (void)dismissPanelWithCompletion:(void (^)(void))completion;
 @end
 
 @interface LGGridController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UISearchBarDelegate, PHPickerViewControllerDelegate, UIGestureRecognizerDelegate>
@@ -3839,25 +3852,15 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     sheet.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     __weak typeof(self) weakSelf = self;
     sheet.handler = ^(LGSheetAction action, CGFloat value) { [weakSelf handleSheetAction:action value:value]; };
-    if (@available(iOS 15.0, *)) {
-        UISheetPresentationController *presentation = sheet.sheetPresentationController;
-        presentation.detents = @[UISheetPresentationControllerDetent.mediumDetent,
-                                 UISheetPresentationControllerDetent.largeDetent];
-        presentation.prefersGrabberVisible = YES;
-        presentation.preferredCornerRadius = 24;
-        // iOS 26.1+ only: an empty visual effect removes the Liquid Glass background
-        // UIKit puts behind a half-height sheet. Probed by selector so the binary still
-        // builds and runs against SDKs that do not declare the property.
-        SEL clearEffect = NSSelectorFromString(@"setBackgroundEffect:");
-        if ([presentation respondsToSelector:clearEffect]) {
-            @try {
-                ((void (*)(id, SEL, id))objc_msgSend)(presentation, clearEffect, [[UIVisualEffect alloc] init]);
-            } @catch (__unused NSException *e) {
-                LGLog(@"Sheet backgroundEffect opt-out unavailable");
-            }
-        }
-    }
-    [self presentViewController:sheet animated:YES completion:nil];
+    LGSettingsPanelController *panel = [LGSettingsPanelController new];
+    panel.content = sheet;
+    panel.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
+    panel.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    __weak typeof(panel) weakPanel = panel;
+    sheet.dismissRequest = ^(void (^completion)(void)) {
+        [weakPanel dismissPanelWithCompletion:completion];
+    };
+    [self presentViewController:panel animated:NO completion:^{ [weakPanel animateIn]; }];
 }
 
 - (void)handleSheetAction:(LGSheetAction)action value:(CGFloat)value {
@@ -3924,6 +3927,165 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     [super traitCollectionDidChange:previousTraitCollection];
     [self syncIconAppearance];
 }
+@end
+
+@implementation LGSettingsPanelController {
+    UIView *_dimView;
+    UIView *_panelView;
+    NSLayoutConstraint *_panelHeight;
+    CGFloat _halfHeight;
+    CGFloat _fullHeight;
+    CGFloat _dragStartHeight;
+    BOOL _sized;
+    BOOL _dismissing;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.clearColor;
+
+    _dimView = [UIView new];
+    _dimView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    _dimView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_dimView];
+    [_dimView addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dimTapped)]];
+
+    _panelView = [UIView new];
+    _panelView.translatesAutoresizingMaskIntoConstraints = NO;
+    _panelView.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark ? UIColor.blackColor : [UIColor colorWithWhite:0.949 alpha:1];
+    }];
+    _panelView.layer.cornerRadius = 24;
+    _panelView.layer.cornerCurve = kCACornerCurveContinuous;
+    _panelView.layer.maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    _panelView.clipsToBounds = YES;
+    [self.view addSubview:_panelView];
+
+    UIView *grabber = [UIView new];
+    grabber.translatesAutoresizingMaskIntoConstraints = NO;
+    grabber.backgroundColor = UIColor.tertiaryLabelColor;
+    grabber.layer.cornerRadius = 2.5;
+    [_panelView addSubview:grabber];
+
+    // Only the strip at the top drags the panel; the content below keeps its scrolling.
+    UIView *handleArea = [UIView new];
+    handleArea.translatesAutoresizingMaskIntoConstraints = NO;
+    [_panelView addSubview:handleArea];
+    [handleArea addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)]];
+
+    UIView *contentView = nil;
+    if (self.content) {
+        [self addChildViewController:self.content];
+        contentView = self.content.view;
+        contentView.translatesAutoresizingMaskIntoConstraints = NO;
+        [_panelView addSubview:contentView];
+        [self.content didMoveToParentViewController:self];
+    }
+
+    _panelHeight = [_panelView.heightAnchor constraintEqualToConstant:MAX(360, round(UIScreen.mainScreen.bounds.size.height * 0.58))];
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
+        [_dimView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [_dimView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_dimView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_dimView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_panelView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [_panelView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [_panelView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        _panelHeight,
+        [grabber.centerXAnchor constraintEqualToAnchor:_panelView.centerXAnchor],
+        [grabber.topAnchor constraintEqualToAnchor:_panelView.topAnchor constant:6],
+        [grabber.widthAnchor constraintEqualToConstant:36],
+        [grabber.heightAnchor constraintEqualToConstant:5],
+        [handleArea.topAnchor constraintEqualToAnchor:_panelView.topAnchor],
+        [handleArea.leadingAnchor constraintEqualToAnchor:_panelView.leadingAnchor],
+        [handleArea.trailingAnchor constraintEqualToAnchor:_panelView.trailingAnchor],
+        [handleArea.heightAnchor constraintEqualToConstant:26],
+    ]];
+    if (contentView) {
+        [constraints addObjectsFromArray:@[
+            [contentView.topAnchor constraintEqualToAnchor:_panelView.topAnchor constant:18],
+            [contentView.leadingAnchor constraintEqualToAnchor:_panelView.leadingAnchor],
+            [contentView.trailingAnchor constraintEqualToAnchor:_panelView.trailingAnchor],
+            [contentView.bottomAnchor constraintEqualToAnchor:_panelView.bottomAnchor],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat height = self.view.bounds.size.height;
+    if (height <= 0) return;
+    _fullHeight = MAX(320, height - self.view.safeAreaInsets.top - 8);
+    _halfHeight = MIN(_fullHeight, MAX(360, round(height * 0.58)));
+    if (!_sized) {
+        _sized = YES;
+        _panelHeight.constant = _halfHeight;
+    } else if (_panelHeight.constant > _fullHeight) {
+        _panelHeight.constant = _fullHeight;
+    }
+}
+
+- (void)animateIn {
+    [self.view layoutIfNeeded];
+    _panelView.transform = CGAffineTransformMakeTranslation(0, _panelHeight.constant);
+    _dimView.alpha = 0;
+    [UIView animateWithDuration:0.34 delay:0 usingSpringWithDamping:0.92 initialSpringVelocity:0.4
+                        options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self->_panelView.transform = CGAffineTransformIdentity;
+        self->_dimView.alpha = 1;
+    } completion:nil];
+}
+
+- (void)dismissPanelWithCompletion:(void (^)(void))completion {
+    if (_dismissing) return;
+    _dismissing = YES;
+    [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self->_panelView.transform = CGAffineTransformMakeTranslation(0, self->_panelView.bounds.size.height);
+        self->_dimView.alpha = 0;
+    } completion:^(__unused BOOL finished) {
+        [self dismissViewControllerAnimated:NO completion:completion];
+    }];
+}
+
+- (void)dimTapped {
+    [self dismissPanelWithCompletion:nil];
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)pan {
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan:
+            _dragStartHeight = _panelHeight.constant;
+            break;
+        case UIGestureRecognizerStateChanged: {
+            CGFloat offset = [pan translationInView:self.view].y;
+            _panelHeight.constant = MIN(_fullHeight, MAX(120, _dragStartHeight - offset));
+            [self.view layoutIfNeeded];
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled: {
+            CGFloat velocity = [pan velocityInView:self.view].y;
+            CGFloat current = _panelHeight.constant;
+            if (velocity > 900 || current < _halfHeight * 0.55) {
+                [self dismissPanelWithCompletion:nil];
+                return;
+            }
+            CGFloat target = (velocity < -400 || current > (_halfHeight + _fullHeight) / 2) ? _fullHeight : _halfHeight;
+            [UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.9 initialSpringVelocity:0
+                                options:UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{
+                self->_panelHeight.constant = target;
+                [self.view layoutIfNeeded];
+            } completion:nil];
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 @end
 
 static const void *LGOverlayKey = &LGOverlayKey;
@@ -4349,7 +4511,8 @@ __attribute__((constructor)) static void LGInitialize(void) {
         return traits.userInterfaceStyle == UIUserInterfaceStyleDark ? UIColor.blackColor : [UIColor colorWithWhite:0.949 alpha:1];
     }];
 
-    UIScrollView *scroll = [UIScrollView new];
+    self.scrollView = [UIScrollView new];
+    UIScrollView *scroll = self.scrollView;
     scroll.alwaysBounceVertical = YES;
     scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -4640,6 +4803,23 @@ __attribute__((constructor)) static void LGInitialize(void) {
     return button;
 }
 
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    // The panel reaches the screen bottom, so the scroll view has to reserve the home
+    // indicator itself (it ignores the safe area: inset adjustment is Never).
+    CGFloat bottom = MAX(0, self.view.safeAreaInsets.bottom - 12);
+    self.scrollView.contentInset = UIEdgeInsetsMake(0, 0, bottom, 0);
+    self.scrollView.verticalScrollIndicatorInsets = UIEdgeInsetsMake(0, 0, bottom, 0);
+}
+
+- (void)lgDismiss:(void (^)(void))completion {
+    if (self.dismissRequest) {
+        self.dismissRequest(completion);
+        return;
+    }
+    [self dismissViewControllerAnimated:YES completion:completion];
+}
+
 // Live settings (columns/names/spacing) apply behind the sheet without closing
 // it; anything that presents another controller runs after dismissal.
 - (void)fire:(LGSheetAction)action dismiss:(BOOL)dismiss {
@@ -4648,12 +4828,12 @@ __attribute__((constructor)) static void LGInitialize(void) {
         if (handler) handler(action, 0);
         return;
     }
-    [self dismissViewControllerAnimated:YES completion:^{
+    [self lgDismiss:^{
         if (handler) handler(action, 0);
     }];
 }
 
-- (void)closeTapped { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)closeTapped { [self lgDismiss:nil]; }
 - (void)columnsChanged:(UISegmentedControl *)control { [self fire:(control.selectedSegmentIndex == 0 ? LGSheetActionColumns4 : LGSheetActionColumns5) dismiss:NO]; }
 - (void)namesChanged:(UISwitch *)control { [self fire:LGSheetActionToggleNames dismiss:NO]; }
 - (void)spacingChanged:(UISegmentedControl *)control { [self fire:LGSheetActionToggleCompact dismiss:NO]; }
