@@ -22,6 +22,7 @@ main() {
   OUTPUT="$PROJECT_DIR/build/${NAME}.dylib"
   set -x
   xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$SDK_PATH" \
+    -DLG_VERSION_FALLBACK="\"${VERSION}\"" \
     -dynamiclib -fobjc-arc -fblocks -O2 -g -Wall -Wextra \
     -Wno-unused-parameter -Wno-deprecated-declarations \
     -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
