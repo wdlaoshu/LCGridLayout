@@ -261,6 +261,249 @@ static NSString *LGLoadedName(void) {
     return @"LCGridLayout";
 }
 
+// Installed version: the release file is named LCGridLayout_v<version>.dylib, so the
+// loaded path is the most reliable source. The build script also bakes VERSION in as a
+// fallback for renamed files.
+#ifndef LG_VERSION_FALLBACK
+#define LG_VERSION_FALLBACK "1.0.0"
+#endif
+
+static NSString *LGInstalledVersion(void) {
+    static NSString *version;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *name = LGLoadedName();
+        NSRegularExpression *pattern = [NSRegularExpression regularExpressionWithPattern:@"v([0-9]+\\.[0-9]+\\.[0-9]+)"
+                                                                                 options:0 error:nil];
+        NSTextCheckingResult *match = [pattern firstMatchInString:name options:0 range:NSMakeRange(0, name.length)];
+        version = match ? [name substringWithRange:[match rangeAtIndex:1]] : @LG_VERSION_FALLBACK;
+    });
+    return version;
+}
+
+// MARK: - Update check (ported from LCSwitcher)
+
+static NSString *const LGUpdateReleaseAPI = @"https://api.github.com/repos/wdlaoshu/LCGridLayout/releases/latest";
+static NSString *const LGUpdateAttemptKey = @"LCGridLayout.update.lastAttempt";
+static NSString *const LGUpdateSuccessKey = @"LCGridLayout.update.lastSuccess";
+static NSString *const LGUpdateSkippedKey = @"LCGridLayout.update.skippedVersion";
+static NSTimeInterval const LGUpdateRefreshInterval = 6.0 * 60.0 * 60.0;
+static NSTimeInterval const LGUpdateRetryInterval = 15.0 * 60.0;
+
+static BOOL LGVersionNumberIsValid(id version) {
+    if (![version isKindOfClass:NSString.class] || ![version length]) return NO;
+    NSArray<NSString *> *parts = [(NSString *)version componentsSeparatedByString:@"."];
+    if (parts.count != 3) return NO;
+    for (NSString *part in parts) {
+        if (!part.length || part.length > 9) return NO;
+        for (NSUInteger i = 0; i < part.length; i++) {
+            unichar c = [part characterAtIndex:i];
+            if (c < '0' || c > '9') return NO;
+        }
+    }
+    return YES;
+}
+
+static BOOL LGVersionIsNewer(NSString *candidate, NSString *current) {
+    if (!LGVersionNumberIsValid(candidate) || !LGVersionNumberIsValid(current)) return NO;
+    NSArray<NSString *> *a = [candidate componentsSeparatedByString:@"."];
+    NSArray<NSString *> *b = [current componentsSeparatedByString:@"."];
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSInteger x = a[i].integerValue, y = b[i].integerValue;
+        if (x != y) return x > y;
+    }
+    return NO;
+}
+
+static UIViewController *LGUpdateTopViewController(void) {
+    UIWindow *keyWindow = nil, *fallbackWindow = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.hidden || !window.rootViewController) continue;
+            if (window.isKeyWindow) { keyWindow = window; break; }
+            if (!fallbackWindow) fallbackWindow = window;
+        }
+        if (keyWindow) break;
+    }
+    UIViewController *controller = (keyWindow ?: fallbackWindow).rootViewController;
+    while (controller.presentedViewController && !controller.presentedViewController.isBeingDismissed) {
+        controller = controller.presentedViewController;
+    }
+    return controller;
+}
+
+static void LGPresentUpdateAlert(NSString *title, NSString *message, NSArray<UIAlertAction *> *actions) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *presenter = LGUpdateTopViewController();
+        if (!presenter || presenter.isBeingDismissed) return;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+        for (UIAlertAction *action in actions) [alert addAction:action];
+        alert.overrideUserInterfaceStyle = LGPreferredAppearance();
+        [presenter presentViewController:alert animated:YES completion:nil];
+    });
+}
+
+static UIAlertAction *LGUpdateOKAction(void) {
+    return [UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil];
+}
+
+@interface LGUpdateChecker : NSObject
+@property(nonatomic, strong) NSURLSession *session;
++ (instancetype)shared;
++ (void)scheduleAutomaticCheckIfNeeded;
+- (void)checkUserInitiated:(BOOL)userInitiated;
+@end
+
+@implementation LGUpdateChecker {
+    BOOL _busy;
+}
+
++ (instancetype)shared {
+    static LGUpdateChecker *checker;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ checker = [self new]; });
+    return checker;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        configuration.timeoutIntervalForRequest = 25.0;
+        configuration.timeoutIntervalForResource = 120.0;
+        _session = [NSURLSession sessionWithConfiguration:configuration];
+    }
+    return self;
+}
+
++ (void)scheduleAutomaticCheckIfNeeded {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // Only the host process updates, and only while it is actually in front: an
+        // alert queued from the background would appear out of context later.
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        NSTimeInterval attempt = [defaults doubleForKey:LGUpdateAttemptKey];
+        NSTimeInterval success = [defaults doubleForKey:LGUpdateSuccessKey];
+        NSTimeInterval interval = (success >= attempt) ? LGUpdateRefreshInterval : LGUpdateRetryInterval;
+        if (attempt > 0 && now >= attempt && now - attempt < interval) return;
+        [[self shared] checkUserInitiated:NO];
+    });
+}
+
+- (void)checkUserInitiated:(BOOL)userInitiated {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        if (userInitiated) LGPresentUpdateAlert(@"无法检查更新", @"请回到 LiveContainer 前台后再试。", @[LGUpdateOKAction()]);
+        return;
+    }
+    @synchronized (self) {
+        if (_busy) {
+            if (userInitiated) LGPresentUpdateAlert(@"正在检查", @"上一次检查还没有结束，请稍候。", @[LGUpdateOKAction()]);
+            return;
+        }
+        _busy = YES;
+    }
+
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setDouble:NSDate.date.timeIntervalSince1970 forKey:LGUpdateAttemptKey];
+    [defaults synchronize];
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:LGUpdateReleaseAPI]];
+    request.timeoutInterval = 25.0;
+    [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [request setValue:@"LCGridLayout" forHTTPHeaderField:@"User-Agent"];
+
+    NSString *current = LGInstalledVersion();
+    __weak typeof(self) weakSelf = self;
+    [[_session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        NSDictionary<NSString *, NSString *> *release = nil;
+        NSString *failure = nil;
+        if (error) {
+            failure = error.localizedDescription;
+        } else if (status != 200) {
+            failure = [NSString stringWithFormat:@"GitHub 返回状态码 %ld", (long)status];
+        } else {
+            NSError *jsonError = nil;
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+            release = [strongSelf releaseFromJSON:json];
+            if (!release) failure = jsonError.localizedDescription ?: @"发布信息不完整。";
+        }
+
+        @synchronized (strongSelf) { strongSelf->_busy = NO; }
+        if (!strongSelf) return;
+        if (!release) {
+            if (userInitiated) {
+                LGPresentUpdateAlert(@"检查更新失败", failure ?: @"请稍后重试。", @[LGUpdateOKAction()]);
+            }
+            return;
+        }
+
+        [defaults setDouble:NSDate.date.timeIntervalSince1970 forKey:LGUpdateSuccessKey];
+        [defaults synchronize];
+
+        if (!LGVersionIsNewer(release[@"version"], current)) {
+            if (userInitiated) {
+                LGPresentUpdateAlert(@"已是最新版本",
+                                     [NSString stringWithFormat:@"当前 v%@ 已是最新版本。", current],
+                                     @[LGUpdateOKAction()]);
+            }
+            return;
+        }
+
+        NSString *skipped = [defaults stringForKey:LGUpdateSkippedKey];
+        if (!userInitiated && [skipped isEqualToString:release[@"version"]]) return;
+
+        dispatch_async(dispatch_get_main_queue(), ^{ [strongSelf promptForRelease:release]; });
+    }] resume];
+}
+
+- (nullable NSDictionary<NSString *, NSString *> *)releaseFromJSON:(id)json {
+    if (![json isKindOfClass:NSDictionary.class]) return nil;
+    NSString *tag = json[@"tag_name"];
+    NSString *url = json[@"html_url"];
+    if (![tag isKindOfClass:NSString.class] || !tag.length) return nil;
+    if (![url isKindOfClass:NSString.class] || !url.length) return nil;
+    NSURL *page = [NSURL URLWithString:url];
+    if (![page.scheme isEqualToString:@"https"] || ![page.host isEqualToString:@"github.com"]) return nil;
+
+    NSString *version = ([tag hasPrefix:@"v"] || [tag hasPrefix:@"V"]) ? [tag substringFromIndex:1] : tag;
+    if (!LGVersionNumberIsValid(version)) return nil;
+
+    id body = json[@"body"];
+    NSString *notes = [body isKindOfClass:NSString.class] ? body : @"";
+    notes = [notes stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+    notes = [notes stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (notes.length > 900) {
+        NSRange range = [notes rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 900)];
+        notes = [[notes substringWithRange:range] stringByAppendingString:@"\n…（完整说明见 Release 页面）"];
+    }
+    if (!notes.length) notes = @"此版本未提供更新说明。";
+
+    return @{@"version": version, @"tag": tag, @"notes": notes, @"url": url};
+}
+
+- (void)promptForRelease:(NSDictionary<NSString *, NSString *> *)release {
+    NSString *title = [NSString stringWithFormat:@"发现新版本 %@", release[@"tag"]];
+    NSString *message = [NSString stringWithFormat:@"当前版本 v%@\n\n%@", LGInstalledVersion(), release[@"notes"]];
+
+    UIAlertAction *open = [UIAlertAction actionWithTitle:@"前往下载" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSURL *page = [NSURL URLWithString:release[@"url"]];
+        if (page) [UIApplication.sharedApplication openURL:page options:@{} completionHandler:nil];
+    }];
+    UIAlertAction *skip = [UIAlertAction actionWithTitle:@"跳过此版本" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        [defaults setObject:release[@"version"] forKey:LGUpdateSkippedKey];
+        [defaults synchronize];
+    }];
+    UIAlertAction *later = [UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil];
+
+    LGPresentUpdateAlert(title, message, @[open, skip, later]);
+}
+
+@end
+
 static NSString *LGBackgroundPath(void) {
     NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
     NSURL *dir = [support URLByAppendingPathComponent:@"LCGridLayout" isDirectory:YES];
@@ -1097,6 +1340,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     LGSheetActionSwitchToGrid,
     LGSheetActionIconScale,
     LGSheetActionAppearance,
+    LGSheetActionCheckUpdate,
 };
 
 // Grouped card layout instead of a tall action sheet: every setting is one row
@@ -3396,6 +3640,12 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
         case LGSheetActionSwitchToGrid:
             [self showGrid];
             break;
+        case LGSheetActionCheckUpdate:
+            // The sheet is still dismissing; let it finish before the alert appears.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [[LGUpdateChecker shared] checkUserInitiated:YES];
+            });
+            break;
     }
 }
 
@@ -3778,6 +4028,9 @@ __attribute__((constructor)) static void LGInitialize(void) {
             LGLog([NSString stringWithFormat:@"Host gate passed: LiveContainer %@ (>= 3.8.0); %@ loaded; hooks viewWillAppear=%d viewDidLayoutSubviews=%d",
                    LGDetectedVersion ?: @"?", LGLoadedName(), LGWillAppearHooked, LGDidLayoutHooked]);
             LGLog(LGNativeHooksInstalled ? @"Native customization hooks installed" : @"Native customization unavailable: LCAppInfo interface mismatch; grid only");
+            // LCSwitcher-style check: 6h between successful checks, 15min retry after
+            // a failure, never while the host is in the background.
+            [LGUpdateChecker scheduleAutomaticCheckIfNeeded];
             // Polling is now only a safety net: the appearance hooks do the real
             // mount before the first frame. The tick still matters for pages that
             // never go through viewWillAppear (SwiftUI rebuilding the page under a
@@ -3930,6 +4183,18 @@ __attribute__((constructor)) static void LGInitialize(void) {
         [self rowWithTitle:@"对比测试" control:systemPulse]
     ]]];
     [root addArrangedSubview:self.hapticStatus];
+
+    UILabel *versionLabel = [UILabel new];
+    versionLabel.text = [NSString stringWithFormat:@"v%@", LGInstalledVersion()];
+    versionLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    versionLabel.textColor = UIColor.secondaryLabelColor;
+    [versionLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [root addArrangedSubview:[self cardWithRows:@[
+        [self rowWithTitle:@"当前版本" control:versionLabel],
+        [self separator],
+        [self rowWithTitle:@"检查更新" control:[self pillButton:@"检查" action:@selector(checkUpdateTapped)]],
+    ]]];
+    [root setCustomSpacing:6 afterView:root.arrangedSubviews.lastObject];
 
     // Plain row on the sheet background: no card, no separator, no shadow. It reads as
     // a secondary action, which is what it is.
@@ -4124,6 +4389,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
 - (void)chooseTapped { [self fire:LGSheetActionChooseBackground dismiss:YES]; }
 - (void)removeTapped { [self fire:LGSheetActionRemoveBackground dismiss:YES]; }
 - (void)exportTapped { [self fire:LGSheetActionExportLog dismiss:YES]; }
+- (void)checkUpdateTapped { [self fire:LGSheetActionCheckUpdate dismiss:YES]; }
 - (void)switchTapped {
     [self fire:(self.nativeMode ? LGSheetActionSwitchToGrid : LGSheetActionSwitchMode) dismiss:YES];
 }
