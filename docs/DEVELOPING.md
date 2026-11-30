@@ -41,6 +41,7 @@ BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已
 | 冷启动模式 | LGSessionNativeMode，仅进程内变量；启动移除旧 LCGridLayout.nativeList 偏好 |
 | 隐藏解锁状态 | LGSessionHiddenUnlocked，仅进程内变量；认证后设置，页面 refresh 读取，重启清空 |
 | 检查更新 | LGInstalledVersion / LGUpdateChecker；scheduleAutomaticCheckIfNeeded；设置行 checkUpdateTapped；版本比较 LGVersionIsNewer |
+| 自动安装 | LGUpdateDataIsDylib / LGUpdateSHA256Hex / LGUpdateInstalledPath；installData:release:progress:（暂存→ZSign→checkCodeSignature→rename）；失败回退 saveForManualInstall |
 
 ## 持久化
 
@@ -54,6 +55,7 @@ BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已
 - LCGridLayout.customizations：按 local/shared、bundle id、folder 组合标识，记录可选 name 和 icon 文件名。绝不能写到 Info.plist 或改变启动 folder/container。
 - LCGridLayout.titleX / titleFont：沿用分支的标题测量缓存。
 - LCGridLayout.update.lastAttempt / lastSuccess / skippedVersion：上次检查时间、成功时间与跳过的版本；不随冷启动清除。
+- LCGridLayout.update.installedFile：应用内更新写入的新 dylib 路径；文件存在且版本更新时视为已安装，重启后以加载文件名为准。
 
 文件：Library/Application Support/LCGridLayout/background.jpg；Icons/<随机 UUID>.png 为 512px 自定义图标。只允许该目录中的单层 PNG 文件名。原子写入新图标后更新映射，再清旧文件；恢复一项时保留另一项；从网格卸载时清理对应定制。
 

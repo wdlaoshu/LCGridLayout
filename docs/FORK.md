@@ -5,6 +5,16 @@ AGPL-3.0 第 5(a) 条要求衍生作品标注修改并给出日期。以下是�
 
 同步上游时不要删除本文件，也不要删掉 `.github/upstream-state.json`。
 
+## 1.1.0 — 自动安装更新（2026-11-30）
+
+用户要求把检查更新补成可自动安装。
+
+- 移植 lcswitcher 的自更新路径：解析 Release 里 `LCGridLayout*.dylib` 资产与 `sha256:` digest，下载后校验哈希，再用 `LGUpdateDataIsDylib` 确认是 arm64、`MH_DYLIB`、install name 含 LCGridLayout。
+- 在 Tweaks 的隐藏目录 `.lcgridlayout-update` 暂存并调用 `LCUtils signFilesWithZSignWithURLs:completionHandler:`（证书 `certificateData`、密码 `certificatePassword`）重签；有 `checkCodeSignature` 时再验一次。
+- 只有签名成功才替换：新文件按 `LCGridLayout_v<新版本>.dylib` 落位，随后删除旧版本文件，避免下次启动被 TweakLoader 当成两个插件。
+- 任一环节失败都保留旧文件；没有证书/密码时把新 dylib 存到 LC 的 Documents 并提示手动导入（需先删除旧文件）。
+- 已写入的新版本记录在 `LCGridLayout.update.installedFile`；该文件仍存在且版本更新时，检查更新视为已是最新，重启后以实际加载的文件名为准。
+
 ## 1.0.0 — 检查更新（2026-11-30）
 
 用户要求参考 [wdlaoshu/lcswitcher](https://github.com/wdlaoshu/lcswitcher) 的检查更新，并发布正式版。
