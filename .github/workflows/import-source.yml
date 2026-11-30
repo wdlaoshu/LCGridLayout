@@ -29,6 +29,8 @@ on:
 
 permissions:
   contents: write
+  # 分支里包含 .github/workflows/build.yml，没有这个 scope 会被 GitHub 拒绝推送。
+  workflows: write
 
 concurrency:
   group: import-source-${{ github.ref }}
