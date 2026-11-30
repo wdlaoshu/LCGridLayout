@@ -25,7 +25,7 @@ sha256sum LCGridLayout_v{{VERSION}}.dylib   # 见附件 SHA256SUMS.txt
 
 对应源码（含构建脚本与全部改动）：
 
-https://github.com/vaeann/LCGridLayout/tree/{{COMMIT}}
+https://github.com/wdlaoshu/LCGridLayout/tree/{{COMMIT}}
 
 本仓库是 [Kan9e/LCGridLayout](https://github.com/Kan9e/LCGridLayout) 的衍生作品，
-按 **AGPL-3.0** 分发；改动记录见 [docs/FORK.md](https://github.com/vaeann/LCGridLayout/blob/main/docs/FORK.md)。
+按 **AGPL-3.0** 分发；改动记录见 [docs/FORK.md](https://github.com/wdlaoshu/LCGridLayout/blob/{{COMMIT}}/docs/FORK.md)。
