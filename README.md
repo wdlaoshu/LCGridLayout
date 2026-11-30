@@ -2,13 +2,14 @@
 
 > 基于 [vaeann/LCGridLayout](https://github.com/vaeann/LCGridLayout) 的 `v0.0.2-beta02`（`c13f20e`）继续开发；原始项目为 [Kan9e/LCGridLayout](https://github.com/Kan9e/LCGridLayout)。保留两者署名，按 **AGPL-3.0** 分发，见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
-当前版本 **1.1.0**。安装文件与对应源码见 [GitHub Releases](https://github.com/wdlaoshu/LCGridLayout/releases)。插件用于 LiveContainer 3.8.0+、iOS 15+、arm64；版本门禁通过不等于所有宿主版本均已验证。
+当前版本 **1.2.0**。安装文件与对应源码见 [GitHub Releases](https://github.com/wdlaoshu/LCGridLayout/releases)。插件用于 LiveContainer 3.8.0+、iOS 15+、arm64；版本门禁通过不等于所有宿主版本均已验证。
 
-## 1.1.0
+## 1.2.0
 
-- **自动安装更新**：检查到新版本后可「立即更新」——下载对应 dylib、校验 GitHub 提供的 SHA-256、确认是 arm64 LCGridLayout 动态库，然后调用 LiveContainer 的 ZSign 接口用当前证书重签，签名校验通过后才原子替换 Tweaks 目录里的旧文件（新文件名带版本号，旧文件同时删除，避免下次启动加载两份）。
-- **失败安全**：下载失败、哈希不符、不是有效 dylib、没有证书/密码、签名失败时，旧版本一律不动；无签名环境会把新 dylib 存到 LC 的 Documents 供手动导入，并提示先在 Tweaks 里删除旧文件。
-- 替换完成后提示「完全退出 LC 再打开」；重启前插件仍按旧版本运行，检查更新会以已写入的新版本为准，不再重复提示。
+- **更新 = 替换 + 手动签名**：检查到新版本后点「立即更新」，插件下载对应 dylib、核对 GitHub 的 SHA-256、确认是 arm64 LCGridLayout 动态库，然后把新文件放进 LiveContainer 的 Tweaks 目录并删除旧版本（新文件名带版本号，避免下次启动同时加载两份）。
+- **不自动签名**：LiveContainer 的插件签名本来就要在 Tweaks 页面手动完成，插件拿不到也不该代签。替换完成后会提示：打开 Tweaks → 点签名按钮完成签名 → 完全退出重开。签名之前新版本不会被加载。
+- **失败安全**：下载失败、哈希不符、不是有效 dylib、写入失败时，旧版本保持不动并提示去 Releases 手动下载。
+- 替换后插件仍按旧版本运行到重启为止；检查更新以已写入磁盘的新版本为准，不会反复提示。
 
 ## 1.0.0
 
@@ -81,6 +82,7 @@ bash scripts/build.sh
 
 ## 变更记录
 
+- **1.2.0**：更新改为「替换 + 手动签名」——不再尝试 ZSign 自动签名，下载校验后直接替换 Tweaks 里的文件并提示去签名。
 - **1.1.0**：检查更新支持自动安装（ZSign 重签 + 校验通过后原子替换，失败不动旧版）；其余与 1.0.0 相同。
 - **1.0.0**：正式版。新增「检查更新」（GitHub Release 检测、自动检查、跳过版本、打开发布页）；其余功能与 0.0.8 相同。
 - **0.0.8**：修复 iOS 26 上半高「网格设置」面板被系统套上 Liquid Glass、强制夜间时显示成浅色磨砂的问题；面板背景改为固定实色。
