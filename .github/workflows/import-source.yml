@@ -1,0 +1,103 @@
+name: Import source branch
+
+# 一次性迁移工具：把已发布版本的源码树落到独立分支，避免用 API/浏览器逐字上传
+# 220KB 的单文件源码；同时把 build.yml 补到默认分支，让 workflow_dispatch 能从
+# 该分支触发构建。产物仍由 build.yml 构建，这里不重复编译。
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "要导入的 Release tag（资产名需包含 -source.zip）"
+        type: string
+        required: true
+        default: "v0.0.6"
+      branch:
+        description: "目标分支"
+        type: string
+        required: true
+        default: "v0.0.6"
+      expected_source_sha256:
+        description: "Sources/LCGridLayout.m 的 SHA-256（防止导入错资产）"
+        type: string
+        required: true
+        default: "8810442ae5f112fa74b8a7d92a33d2ab0b7131d3906f803fb7d4860825b8bd03"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: import-source-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  import:
+    name: 导入源码并建立分支
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 下载 Release 源码包
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release /tmp/tree
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*-source.zip' -D /tmp/release
+          ls -l /tmp/release
+          unzip -q /tmp/release/*-source.zip -d /tmp/tree
+          SRC="$(find /tmp/tree -mindepth 1 -maxdepth 1 -type d | head -1)"
+          test -n "$SRC"
+          test -f "$SRC/Sources/LCGridLayout.m"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+          echo "文件数：$(find "$SRC" -type f | wc -l)"
+
+      - name: 校验源码指纹
+        run: |
+          set -euo pipefail
+          ACTUAL="$(sha256sum "$SRC/Sources/LCGridLayout.m" | awk '{print $1}')"
+          EXPECTED="${{ inputs.expected_source_sha256 }}"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::源码指纹不匹配：期望 $EXPECTED，实际 $ACTUAL"
+            exit 1
+          fi
+          echo "OK: 源码指纹一致（$ACTUAL）"
+
+      - name: 建立分支（main + 该版本源码）
+        env:
+          BRANCH: ${{ inputs.branch }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH" origin/main
+          git rm -rfq .
+          cp -a "$SRC"/. .
+          git add -A
+          git commit -q -m "LCGridLayout ${TAG#v}: 导入 Release 对应源码作为基线 [skip ci]"
+          git push -f origin "HEAD:refs/heads/$BRANCH"
+          echo "分支 \`$BRANCH\` → $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 给默认分支补上构建工作流
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          # build.yml 必须存在于默认分支，workflow_dispatch 才能从其他分支触发。
+          # 用 GITHUB_TOKEN 推送不会触发新的 workflow run，不会产生一次必然失败的构建。
+          git fetch origin
+          git checkout -B ci-main origin/main
+          git checkout "origin/$BRANCH" -- .github/workflows/build.yml
+          if git diff --cached --quiet; then
+            echo "build.yml 已存在，跳过"
+            exit 0
+          fi
+          git commit -q -m "ci: 启用 dylib 构建工作流（与 $BRANCH 分支一致） [skip ci]"
+          git push origin ci-main:main
+          echo "main 已加入 .github/workflows/build.yml" >> "$GITHUB_STEP_SUMMARY"
