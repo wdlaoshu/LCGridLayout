@@ -2,7 +2,13 @@
 
 > 基于 [vaeann/LCGridLayout](https://github.com/vaeann/LCGridLayout) 的 `v0.0.2-beta02`（`c13f20e`）继续开发；原始项目为 [Kan9e/LCGridLayout](https://github.com/Kan9e/LCGridLayout)。保留两者署名，按 **AGPL-3.0** 分发，见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
-当前版本 **0.0.6**。安装文件与对应源码见 [GitHub Releases](https://github.com/Kan9e/LCGridLayout/releases/tag/v0.0.6)。插件用于 LiveContainer 3.8.0+、iOS 15+、arm64；版本门禁通过不等于所有宿主版本均已验证。
+当前版本 **1.0.0**。安装文件与对应源码见 [GitHub Releases](https://github.com/wdlaoshu/LCGridLayout/releases)。插件用于 LiveContainer 3.8.0+、iOS 15+、arm64；版本门禁通过不等于所有宿主版本均已验证。
+
+## 1.0.0
+
+- **检查更新**：「网格设置」显示当前版本，可手动检查；启动后自动检查（成功一次后 6 小时再查，失败 15 分钟后重试）。读取 GitHub 最新正式 Release，按三段版本号比较，发现新版本时显示更新说明，可「前往下载」或「跳过此版本」。
+- **不自动替换 dylib**：插件必须用 LiveContainer 内的证书重签才能加载，所以更新只负责检测与跳转，下载、导入、重签仍在 Tweaks 页面完成。
+- **版本来源**：优先从加载的 dylib 文件名（`LCGridLayout_v<版本>.dylib`）解析，构建脚本同时把 `VERSION` 编译进二进制作为兜底。
 
 ## 本次改动
 
@@ -69,6 +75,7 @@ bash scripts/build.sh
 
 ## 变更记录
 
+- **1.0.0**：正式版。新增「检查更新」（GitHub Release 检测、自动检查、跳过版本、打开发布页）；其余功能与 0.0.8 相同。
 - **0.0.8**：修复 iOS 26 上半高「网格设置」面板被系统套上 Liquid Glass、强制夜间时显示成浅色磨砂的问题；面板背景改为固定实色。
 - **0.0.7**：只有一个空间时不再显示底部页点（原来是一个孤立的房子标记），多空间改为纯圆点；移除 iOS 16+ 的页点图标 API，恢复 iOS 15 兼容。
 - **0.0.2 beta02**：修 beta01 的回归「切换按钮不见了」——beta01 用 `presentationController` 判断"页面是不是弹窗里的"，这个 UIKit 属性的实际行为不可靠，把正常的 App 页也误判了，宫格挂不上/被反复摘除，右下角切换按钮随之消失。现在改看**页面标题**这个业务特征：挂载后 0.6 秒复查一次，标题变成「错误」这类对不上的值才摘掉并拉黑（真正的 Apps 页标题只会是空或「我的应用」，来自 LC 自己的语言文件，永远不会对不上）
