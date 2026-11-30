@@ -3330,6 +3330,17 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
                                  UISheetPresentationControllerDetent.largeDetent];
         presentation.prefersGrabberVisible = YES;
         presentation.preferredCornerRadius = 24;
+        // iOS 26.1+ only: an empty visual effect removes the Liquid Glass background
+        // UIKit puts behind a half-height sheet. Probed by selector so the binary still
+        // builds and runs against SDKs that do not declare the property.
+        SEL clearEffect = NSSelectorFromString(@"setBackgroundEffect:");
+        if ([presentation respondsToSelector:clearEffect]) {
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(presentation, clearEffect, [[UIVisualEffect alloc] init]);
+            } @catch (__unused NSException *e) {
+                LGLog(@"Sheet backgroundEffect opt-out unavailable");
+            }
+        }
     }
     [self presentViewController:sheet animated:YES completion:nil];
 }
@@ -3804,7 +3815,15 @@ __attribute__((constructor)) static void LGInitialize(void) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    // iOS 26 wraps a partially expanded sheet (`.medium`) in a Liquid Glass background
+    // that follows the system appearance, not the one this plugin forces: with "keep
+    // night" selected the panel came out light and translucent with white text.
+    // A concrete colour instead of a system colour turns that glass off; the empty
+    // backgroundEffect set in -showSettings covers iOS 26.1+, where system colours
+    // keep the effect. Values match systemGroupedBackground (#000 / #F2F2F7).
+    self.view.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark ? UIColor.blackColor : [UIColor colorWithWhite:0.949 alpha:1];
+    }];
 
     UIScrollView *scroll = [UIScrollView new];
     scroll.alwaysBounceVertical = YES;
